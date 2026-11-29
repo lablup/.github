@@ -1,0 +1,768 @@
+name: Security checks
+
+# Reusable workflow. See docs/security-workflow.md for usage.
+
+on:
+  workflow_call:
+    inputs:
+      secrets:
+        description: Scan the commit range for committed secrets (gitleaks).
+        type: boolean
+        default: true
+      workflow-lint:
+        description: Lint .github/workflows with zizmor (medium severity and above fail).
+        type: boolean
+        default: true
+      deps:
+        description: Fail on vulnerabilities newly introduced in lockfiles (osv-scanner).
+        type: boolean
+        default: true
+      go-vuln:
+        description: Run govulncheck for each changed go.mod directory.
+        type: boolean
+        default: true
+      rust-advisory:
+        description: Run cargo-audit when Cargo.lock changes.
+        type: boolean
+        default: false
+      js-audit:
+        description: Run npm, pnpm or yarn audit (high and above fail) when a JS lockfile changes.
+        type: boolean
+        default: false
+      lockfiles:
+        description: Newline or comma separated lockfile paths for the deps job. Empty means auto-detect.
+        type: string
+        default: ""
+      exclude-paths:
+        description: Newline or comma separated path prefixes excluded from every job.
+        type: string
+        default: ""
+      go-private:
+        description: GOPRIVATE pattern applied when the go-private-token secret is set.
+        type: string
+        default: github.com/lablup/*
+      runs-on:
+        description: Runner label (Ubuntu x64).
+        type: string
+        default: ubuntu-latest
+    secrets:
+      go-private-token:
+        description: Token that can read private Go modules (go-vuln job).
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ${{ inputs.runs-on }}
+    outputs:
+      has_base: ${{ steps.detect.outputs.has_base }}
+      base_sha: ${{ steps.detect.outputs.base_sha }}
+      head_sha: ${{ steps.detect.outputs.head_sha }}
+      workflow_lint: ${{ steps.detect.outputs.workflow_lint }}
+      deps: ${{ steps.detect.outputs.deps }}
+      go_vuln: ${{ steps.detect.outputs.go_vuln }}
+      rust_advisory: ${{ steps.detect.outputs.rust_advisory }}
+      js_audit: ${{ steps.detect.outputs.js_audit }}
+      deps_files: ${{ steps.detect.outputs.deps_files }}
+      go_dirs: ${{ steps.detect.outputs.go_dirs }}
+      cargo_files: ${{ steps.detect.outputs.cargo_files }}
+      js_files: ${{ steps.detect.outputs.js_files }}
+    steps:
+      - name: Check runner architecture
+        run: |
+          if [ "$(uname -m)" != x86_64 ]; then
+            echo "::error::The security checks download x86_64 binaries; use an Ubuntu x64 runner (runs-on input)."
+            exit 1
+          fi
+          if ! command -v jq > /dev/null; then
+            echo "::error::jq is required on the runner."
+            exit 1
+          fi
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Detect changed areas
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          LOCKFILES: ${{ inputs.lockfiles }}
+          EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        run: |
+          set -euo pipefail
+
+          base=""
+          head=""
+          has_base=false
+          case "$EVENT_NAME" in
+            pull_request)
+              base="$PR_BASE"
+              head="$PR_HEAD"
+              has_base=true
+              ;;
+            pull_request_target)
+              echo "::error::pull_request_target is not supported: it runs with the base repository's secrets on PR content. Use pull_request."
+              exit 1
+              ;;
+            merge_group)
+              base="$MG_BASE"
+              head="$MG_HEAD"
+              has_base=true
+              ;;
+            push)
+              head="$PUSH_AFTER"
+              if [ -n "${PUSH_BEFORE//0/}" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2> /dev/null; then
+                base="$PUSH_BEFORE"
+              elif ! base="$(git rev-parse --verify "origin/${DEFAULT_BRANCH}^{commit}" 2> /dev/null)"; then
+                echo "::error::Cannot resolve origin/${DEFAULT_BRANCH} as the comparison base for this push."
+                exit 1
+              fi
+              has_base=true
+              ;;
+            *)
+              if [ -n "$PR_HEAD" ]; then
+                echo "::error::Event $EVENT_NAME carries a pull request but is not supported. Use pull_request."
+                exit 1
+              fi
+              ;;
+          esac
+
+          # A force push to the default branch can leave base == head: nothing to
+          # compare, so fall back to checking the whole tree and history.
+          if [ "$has_base" = true ] && [ "$base" = "$head" ]; then
+            echo "::notice::Base equals head; running full checks."
+            has_base=false
+            base=""
+            head=""
+          fi
+
+          if [ "$has_base" = true ]; then
+            for sha in "$base" "$head"; do
+              if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+                echo "::error::Unexpected commit id for event $EVENT_NAME."
+                exit 1
+              fi
+            done
+            # --no-renames: rename detection would fetch blobs in the blob:none clone.
+            git -c core.quotePath=false diff -z --no-renames --name-only --diff-filter=ACMRT "$base...$head" > "$RUNNER_TEMP/changed.lst"
+          else
+            git -c core.quotePath=false ls-files -z > "$RUNNER_TEMP/changed.lst"
+          fi
+          if ! iconv -f UTF-8 -t UTF-8 < "$RUNNER_TEMP/changed.lst" > /dev/null 2>&1; then
+            echo "::error::A changed path is not valid UTF-8."
+            exit 1
+          fi
+
+          excludes="$(printf '%s\n' "$EXCLUDE_PATHS" | tr ',' '\n')"
+          explicit="$(printf '%s\n' "$LOCKFILES" | tr ',' '\n')"
+          use_explicit=false
+          if [ -n "$(printf '%s' "$LOCKFILES" | tr -d '[:space:],')" ]; then
+            use_explicit=true
+          fi
+
+          trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+
+          is_excluded() {
+            local p="$1" x
+            while IFS= read -r x; do
+              x="$(trim "$x")"
+              x="${x#./}"
+              x="${x%/}"
+              [ -n "$x" ] || continue
+              case "$p" in
+                "$x" | "$x"/*) return 0 ;;
+              esac
+            done <<< "$excludes"
+            return 1
+          }
+
+          is_explicit() {
+            local p="$1" x
+            while IFS= read -r x; do
+              x="$(trim "$x")"
+              x="${x#./}"
+              [ -n "$x" ] || continue
+              [ "$p" = "$x" ] && return 0
+            done <<< "$explicit"
+            return 1
+          }
+
+          for n in deps_files go_dirs cargo_files js_files; do
+            : > "$RUNNER_TEMP/$n.lst"
+          done
+          github_changed=false
+
+          # Lists are NUL separated so that any file name stays one entry.
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              .github/*) github_changed=true ;;
+            esac
+            if is_excluded "$f"; then
+              continue
+            fi
+            name="${f##*/}"
+            dir="$(dirname "$f")"
+
+            # go.sum alone changing also means the module's dependencies changed.
+            if [ "$name" = go.sum ]; then
+              if [ "$dir" = . ]; then
+                f=go.mod
+              else
+                f="$dir/go.mod"
+              fi
+              name=go.mod
+            fi
+            [ -f "$f" ] || continue
+
+            if [ "$use_explicit" = true ]; then
+              if is_explicit "$f"; then
+                printf '%s\0' "$f" >> "$RUNNER_TEMP/deps_files.lst"
+              fi
+            else
+              case "$name" in
+                package-lock.json | npm-shrinkwrap.json | yarn.lock | pnpm-lock.yaml | bun.lock \
+                  | go.mod | Cargo.lock | poetry.lock | uv.lock | Pipfile.lock | pdm.lock \
+                  | Gemfile.lock | composer.lock | requirements.txt)
+                  printf '%s\0' "$f" >> "$RUNNER_TEMP/deps_files.lst"
+                  ;;
+              esac
+            fi
+
+            case "$name" in
+              go.mod) printf '%s\0' "$dir" >> "$RUNNER_TEMP/go_dirs.lst" ;;
+              Cargo.lock) printf '%s\0' "$f" >> "$RUNNER_TEMP/cargo_files.lst" ;;
+              package-lock.json | npm-shrinkwrap.json | yarn.lock | pnpm-lock.yaml | bun.lock)
+                printf '%s\0' "$f" >> "$RUNNER_TEMP/js_files.lst"
+                ;;
+            esac
+          done < "$RUNNER_TEMP/changed.lst"
+
+          list_json() {
+            jq -Rsc 'split("\u0000") | map(select(length > 0)) | unique' "$RUNNER_TEMP/$1.lst"
+          }
+          flag() { if [ "$(list_json "$1")" != "[]" ]; then echo true; else echo false; fi; }
+          count() { list_json "$1" | jq 'length'; }
+
+          lint=false
+          if [ -d .github/workflows ] && { [ "$has_base" = false ] || [ "$github_changed" = true ]; }; then
+            lint=true
+          fi
+
+          # Only values computed above are written; file names appear in JSON strings only.
+          {
+            echo "has_base=$has_base"
+            echo "base_sha=$base"
+            echo "head_sha=$head"
+            echo "workflow_lint=$lint"
+            echo "deps=$(flag deps_files)"
+            echo "go_vuln=$(flag go_dirs)"
+            echo "rust_advisory=$(flag cargo_files)"
+            echo "js_audit=$(flag js_files)"
+            for n in deps_files go_dirs cargo_files js_files; do
+              echo "$n=$(list_json "$n")"
+            done
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Security checks: changed areas ($EVENT_NAME)"
+            echo
+            echo "| job | runs | files |"
+            echo "|---|---|---|"
+            echo "| secrets | always | $([ "$has_base" = true ] && echo "range $base..$head" || echo "full history") |"
+            echo "| workflow-lint | $lint | .github changed: $github_changed |"
+            echo "| deps | $(flag deps_files) | $(count deps_files) |"
+            echo "| go-vuln | $(flag go_dirs) | $(count go_dirs) |"
+            echo "| rust-advisory | $(flag cargo_files) | $(count cargo_files) |"
+            echo "| js-audit | $(flag js_files) | $(count js_files) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  secrets:
+    name: secrets
+    needs: changes
+    if: ${{ inputs.secrets }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/gitleaks" gitleaks
+
+      - name: Scan commit range
+        env:
+          HAS_BASE: ${{ needs.changes.outputs.has_base }}
+          BASE_SHA: ${{ needs.changes.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.changes.outputs.head_sha }}
+          EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        run: |
+          set -euo pipefail
+
+          config="$RUNNER_TEMP/gitleaks.toml"
+          base_config="$RUNNER_TEMP/gitleaks-base.toml"
+          have_base_config=false
+
+          # With a base commit, the config and ignore file come from the base so
+          # a change cannot switch off its own scan. A config is always passed
+          # explicitly. gitleaks also reads .gitleaksignore from the checkout,
+          # so that file is replaced by the base's copy (or removed).
+          if [ "$HAS_BASE" = true ]; then
+            if git cat-file -e "$BASE_SHA:.gitleaks.toml" 2> /dev/null; then
+              git show "$BASE_SHA:.gitleaks.toml" > "$base_config"
+              have_base_config=true
+            fi
+            rm -f .gitleaksignore
+            if git cat-file -e "$BASE_SHA:.gitleaksignore" 2> /dev/null; then
+              git show "$BASE_SHA:.gitleaksignore" > .gitleaksignore
+            fi
+          elif [ -f .gitleaks.toml ]; then
+            cp .gitleaks.toml "$base_config"
+            have_base_config=true
+          fi
+
+          # exclude-paths becomes a path allowlist.
+          paths=""
+          while IFS= read -r x; do
+            x="$(printf '%s' "$x" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            x="${x#./}"
+            x="${x%/}"
+            [ -n "$x" ] || continue
+            esc="$(printf '%s' "$x" | sed -e 's/[][\\.^$*+?(){}|]/\\&/g')"
+            paths="$paths'''^${esc}(/|\$)''', "
+          done <<< "$(printf '%s\n' "$EXCLUDE_PATHS" | tr ',' '\n')"
+
+          # A wrapper config extends the base config, so a legacy [allowlist]
+          # table in it keeps working next to the new allowlist.
+          if [ -n "$paths" ]; then
+            if [ "$have_base_config" = true ]; then
+              printf '[extend]\npath = "%s"\n' "$base_config" > "$config"
+            else
+              printf '[extend]\nuseDefault = true\n' > "$config"
+            fi
+            printf '\n[[allowlists]]\ndescription = "exclude-paths input"\npaths = [%s]\n' "${paths%, }" >> "$config"
+          elif [ "$have_base_config" = true ]; then
+            cp "$base_config" "$config"
+          else
+            printf '[extend]\nuseDefault = true\n' > "$config"
+          fi
+
+          args=(git --redact --no-banner --verbose --config "$config")
+          if [ "$HAS_BASE" = true ]; then
+            args+=(--log-opts "$BASE_SHA..$HEAD_SHA")
+          fi
+
+          "$RUNNER_TEMP/gitleaks/gitleaks" "${args[@]}" .
+
+  workflow-lint:
+    name: workflow-lint
+    needs: changes
+    if: ${{ inputs.workflow-lint && needs.changes.outputs.workflow_lint == 'true' }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install zizmor
+        env:
+          ZIZMOR_VERSION: 1.33.1
+          ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zizmor.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ZIZMOR_SHA256}  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zizmor"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/zizmor" zizmor
+
+      - name: Lint workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_BASE: ${{ needs.changes.outputs.has_base }}
+          BASE_SHA: ${{ needs.changes.outputs.base_sha }}
+        # Findings of medium severity and above make zizmor exit non-zero.
+        # With a base commit, the zizmor config comes from the base so a change
+        # cannot add ignore rules for itself.
+        run: |
+          set -euo pipefail
+          config_args=()
+          if [ "$HAS_BASE" = true ]; then
+            config_args=(--no-config)
+            for c in .github/zizmor.yml .github/zizmor.yaml zizmor.yml zizmor.yaml; do
+              if git cat-file -e "$BASE_SHA:$c" 2> /dev/null; then
+                git show "$BASE_SHA:$c" > "$RUNNER_TEMP/zizmor-config.yml"
+                config_args=(--config "$RUNNER_TEMP/zizmor-config.yml")
+                break
+              fi
+            done
+          fi
+          "$RUNNER_TEMP/zizmor/zizmor" --min-severity medium --no-progress "${config_args[@]}" .github/workflows
+
+  deps:
+    name: deps
+    needs: changes
+    if: ${{ inputs.deps && needs.changes.outputs.deps == 'true' }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install osv-scanner
+        env:
+          OSV_VERSION: 2.7.1
+          OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/osv"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/osv/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SHA256}  $RUNNER_TEMP/osv/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv/osv-scanner"
+
+      - name: Compare vulnerabilities between base and head
+        env:
+          HAS_BASE: ${{ needs.changes.outputs.has_base }}
+          BASE_SHA: ${{ needs.changes.outputs.base_sha }}
+          FILES_JSON: ${{ needs.changes.outputs.deps_files }}
+        run: |
+          set -euo pipefail
+          osv="$RUNNER_TEMP/osv/osv-scanner"
+          out="$RUNNER_TEMP/osv-out"
+          mkdir -p "$out"
+
+          # osv-scanner.toml holds ignore rules. Use the base's copy so a change
+          # cannot ignore its own vulnerabilities (a new file is removed).
+          if [ "$HAS_BASE" = true ]; then
+            while IFS= read -r -d '' f; do
+              [ "${f##*/}" = osv-scanner.toml ] || continue
+              # Unlink first: a symlink would make the write below follow it.
+              rm -f -- "$f"
+              if git cat-file -e "$BASE_SHA:$f" 2> /dev/null; then
+                git show "$BASE_SHA:$f" > "$f"
+              fi
+            done < <(git -c core.quotePath=false ls-files -z)
+          fi
+
+          # scan <dir> <result file> <strict>: scans the listed lockfiles in <dir>.
+          # strict (head): a missing file or "no packages" (exit 128) is an error.
+          # Not strict (base): files the base lacks are skipped.
+          scan() {
+            local dir="$1" result="$2" strict="$3" f rc=0
+            local -a args=()
+            while IFS= read -r -d '' f; do
+              if [ -f "$dir/$f" ]; then
+                args+=(-L "$f")
+              elif [ "$strict" = true ]; then
+                echo "::error::Lockfile $f is listed but missing."
+                return 1
+              fi
+            done < <(jq -j '.[] + "\u0000"' <<< "$FILES_JSON")
+            if [ "${#args[@]}" -eq 0 ]; then
+              if [ "$strict" = true ]; then
+                echo "::error::No lockfiles to scan."
+                return 1
+              fi
+              echo '{"results":[]}' > "$result"
+              return 0
+            fi
+            (cd "$dir" && "$osv" scan source --format json --output-file "$result" "${args[@]}") || rc=$?
+            case "$rc" in
+              0 | 1) ;;
+              128)
+                if [ "$strict" = true ]; then
+                  echo "::error::osv-scanner found no packages in the listed lockfiles."
+                  return 1
+                fi
+                echo '{"results":[]}' > "$result"
+                ;;
+              *)
+                echo "::error::osv-scanner failed with exit code $rc"
+                return 1
+                ;;
+            esac
+          }
+
+          # keys <dir> <result file>: "<lockfile>|<package>|<vulnerability id>" per line.
+          keys() {
+            jq -r --arg d "$1/" '
+              [ .results[]? | (.source.path | ltrimstr($d)) as $p
+                | .packages[]? | .package.name as $n
+                | .vulnerabilities[]? | "\($p)|\($n)|\(.id)" ] | unique[]' "$2"
+          }
+
+          head_dir="$GITHUB_WORKSPACE"
+          scan "$head_dir" "$out/head.json" true
+          keys "$head_dir" "$out/head.json" | sort -u > "$out/head.keys"
+
+          if [ "$HAS_BASE" = true ]; then
+            base_dir="$RUNNER_TEMP/base"
+            git worktree add --detach "$base_dir" "$BASE_SHA" > /dev/null
+            scan "$base_dir" "$out/base.json" false
+            keys "$base_dir" "$out/base.json" | sort -u > "$out/base.keys"
+          else
+            : > "$out/base.keys"
+          fi
+
+          comm -13 "$out/base.keys" "$out/head.keys" > "$out/new.keys"
+          {
+            echo "### Dependency vulnerabilities"
+            echo
+            echo "base: $(wc -l < "$out/base.keys" | xargs), head: $(wc -l < "$out/head.keys" | xargs), new: $(wc -l < "$out/new.keys" | xargs)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -s "$out/new.keys" ]; then
+            echo "::error::New vulnerabilities in lockfiles (lockfile|package|id):"
+            cat "$out/new.keys"
+            exit 1
+          fi
+          echo "No new vulnerabilities (pre-existing in head: $(wc -l < "$out/head.keys" | xargs))."
+
+  go-vuln:
+    name: go-vuln
+    needs: changes
+    if: ${{ inputs.go-vuln && needs.changes.outputs.go_vuln == 'true' }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install govulncheck
+        env:
+          GOVULNCHECK_VERSION: v1.10.0
+        # govulncheck publishes no release binaries. The module is verified
+        # against the Go checksum database (sum.golang.org).
+        run: |
+          set -euo pipefail
+          GOBIN="$RUNNER_TEMP/govulncheck" go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+
+      - name: Run govulncheck
+        env:
+          GO_DIRS_JSON: ${{ needs.changes.outputs.go_dirs }}
+          # Private modules: the token reaches git only through this step's
+          # environment (GIT_CONFIG_*), never a config file on disk. Without the
+          # secret, GIT_CONFIG_COUNT is 0 and GOPRIVATE stays empty.
+          GOPRIVATE: ${{ secrets.go-private-token != '' && inputs.go-private || '' }}
+          GONOSUMDB: ${{ secrets.go-private-token != '' && inputs.go-private || '' }}
+          GIT_CONFIG_COUNT: ${{ secrets.go-private-token != '' && '1' || '0' }}
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.go-private-token }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: |
+          set -euo pipefail
+          failed=0
+          while IFS= read -r -d '' d; do
+            echo "::group::govulncheck $d"
+            if ! (cd "$d" && "$RUNNER_TEMP/govulncheck/govulncheck" ./...); then
+              failed=1
+            fi
+            echo "::endgroup::"
+          done < <(jq -j '.[] + "\u0000"' <<< "$GO_DIRS_JSON")
+          exit "$failed"
+
+  rust-advisory:
+    name: rust-advisory
+    needs: changes
+    if: ${{ inputs.rust-advisory && needs.changes.outputs.rust_advisory == 'true' }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        env:
+          CARGO_AUDIT_VERSION: 0.23.0
+          CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-audit.tgz"
+          name="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
+          echo "${CARGO_AUDIT_SHA256}  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/cargo-audit"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/cargo-audit" --strip-components=1 "${name}/cargo-audit"
+
+      - name: Run cargo-audit
+        env:
+          HAS_BASE: ${{ needs.changes.outputs.has_base }}
+          BASE_SHA: ${{ needs.changes.outputs.base_sha }}
+          CARGO_FILES_JSON: ${{ needs.changes.outputs.cargo_files }}
+        run: |
+          set -euo pipefail
+
+          # .cargo/audit.toml holds ignore rules. Use the base's copy so a change
+          # cannot ignore its own advisories (a new file is removed).
+          if [ "$HAS_BASE" = true ]; then
+            # Unlink first: a symlink would make the write below follow it.
+            if [ -L .cargo ]; then
+              rm -f .cargo
+            fi
+            rm -f -- .cargo/audit.toml
+            if git cat-file -e "$BASE_SHA:.cargo/audit.toml" 2> /dev/null; then
+              mkdir -p .cargo
+              git show "$BASE_SHA:.cargo/audit.toml" > .cargo/audit.toml
+            fi
+          fi
+
+          failed=0
+          while IFS= read -r -d '' f; do
+            echo "::group::cargo-audit $f"
+            if ! "$RUNNER_TEMP/cargo-audit/cargo-audit" audit --file "$f"; then
+              failed=1
+            fi
+            echo "::endgroup::"
+          done < <(jq -j '.[] + "\u0000"' <<< "$CARGO_FILES_JSON")
+          exit "$failed"
+
+  js-audit:
+    name: js-audit
+    needs: changes
+    if: ${{ inputs.js-audit && needs.changes.outputs.js_audit == 'true' }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pnpm and yarn
+        env:
+          PNPM_VERSION: 12.23.0
+          PNPM_SHA256: b515e29f2ac1adc0fbe63173414a6682827baff24f17e7ad3476821bdef236ac
+          YARN_VERSION: 1.22.22
+          YARN_SHA256: 1ba910c84256998c4bf4b925857c2693adebdc962a2e3075f4f8b67045f45105
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/js-tools"
+          mkdir -p "$tools/pnpm"
+          curl -fsSL --retry 3 -o "$tools/pnpm.tar.gz" \
+            "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VERSION}/pnpm-linux-x64.tar.gz"
+          echo "${PNPM_SHA256}  $tools/pnpm.tar.gz" | sha256sum -c -
+          tar -xzf "$tools/pnpm.tar.gz" -C "$tools/pnpm"
+          curl -fsSL --retry 3 -o "$tools/yarn.js" \
+            "https://github.com/yarnpkg/yarn/releases/download/v${YARN_VERSION}/yarn-${YARN_VERSION}.js"
+          echo "${YARN_SHA256}  $tools/yarn.js" | sha256sum -c -
+
+      - name: Run audit
+        env:
+          JS_FILES_JSON: ${{ needs.changes.outputs.js_files }}
+          # The change under test controls .npmrc, .yarnrc, pnpm settings and
+          # packageManager. Each audit runs in a fresh directory that holds only
+          # the lockfile and a package.json without the "pnpm" section, so project
+          # config files are never read. User config is disabled, the registry is
+          # pinned on the command line, and npm settings that weaken the audit
+          # are reset.
+          YARN_IGNORE_PATH: "1"
+          npm_config_userconfig: /dev/null
+          npm_config_omit: ""
+          npm_config_strict_ssl: "true"
+          npm_config_proxy: ""
+          npm_config_https_proxy: ""
+        # Findings of high severity and above fail. Yarn Berry and Bun lockfiles
+        # are not audited here (the deps job covers them).
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/js-tools"
+          failed=0
+          while IFS= read -r -d '' f; do
+            dir="$(dirname "$f")"
+            name="${f##*/}"
+            echo "::group::audit $f"
+            work="$(mktemp -d)"
+            cp -- "$f" "$work/$name"
+            if [ -f "$dir/package.json" ]; then
+              jq 'del(.pnpm)' "$dir/package.json" > "$work/package.json"
+            else
+              echo '{}' > "$work/package.json"
+            fi
+            case "$name" in
+              package-lock.json | npm-shrinkwrap.json)
+                (cd "$work" && npm audit --package-lock-only --include=dev --audit-level=high --registry=https://registry.npmjs.org/) || failed=1
+                ;;
+              pnpm-lock.yaml)
+                (cd "$work" && "$tools/pnpm/pnpm" audit --audit-level high --ignore-pnpmfile \
+                  --registry=https://registry.npmjs.org/ --config.manage-package-manager-versions=false) || failed=1
+                ;;
+              yarn.lock)
+                if grep -q '^__metadata:' "$f"; then
+                  echo "::warning file=$f::Yarn Berry lockfile is not audited by js-audit"
+                else
+                  (cd "$work" && "$(command -v node)" "$tools/yarn.js" audit --level high \
+                    --no-default-rc --registry https://registry.yarnpkg.com) || failed=1
+                fi
+                ;;
+              *)
+                echo "::warning file=$f::$name is not audited by js-audit"
+                ;;
+            esac
+            echo "::endgroup::"
+          done < <(jq -j '.[] + "\u0000"' <<< "$JS_FILES_JSON")
+          exit "$failed"
+
+  # Single status for branch protection: a skipped job counts as passed, so a
+  # failed `changes` job must fail here instead of silently skipping the rest.
+  result:
+    name: result
+    needs: [changes, secrets, workflow-lint, deps, go-vuln, rust-advisory, js-audit]
+    if: ${{ always() }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - name: Evaluate results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          ALL_RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          set -euo pipefail
+          echo "changes=$CHANGES_RESULT all=$ALL_RESULTS"
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::changes job did not succeed ($CHANGES_RESULT); the other jobs did not run."
+            exit 1
+          fi
+          case ",$ALL_RESULTS," in
+            *,failure,* | *,cancelled,*)
+              echo "::error::At least one security job failed or was cancelled."
+              exit 1
+              ;;
+          esac
